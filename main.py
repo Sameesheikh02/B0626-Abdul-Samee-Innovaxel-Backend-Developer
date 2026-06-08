@@ -1,33 +1,21 @@
 from datetime import datetime, timezone
-from typing import Literal
+from typing import List, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, status
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from database import Base, engine, get_db
 from models import Event, Registration
-from schemas import (
-    EventCreate,
-    EventOut,
-    MessageResponse,
-    RegistrationCreate,
-    RegistrationOut,
-)
+from schemas import EventCreate, EventOut, RegistrationCreate, RegistrationOut
 
 app = FastAPI(title="Event Registration System API")
 
-
-# Create tables when app starts
 Base.metadata.create_all(bind=engine)
 
 
 def normalize_datetime(dt: datetime) -> datetime:
-    """
-    Convert timezone-aware datetime to naive UTC datetime.
-    Keep naive datetimes as-is.
-    """
     if dt.tzinfo is not None:
         return dt.astimezone(timezone.utc).replace(tzinfo=None)
     return dt
@@ -37,52 +25,33 @@ def current_utc_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-def get_active_registration_count(db: Session, event_id: int) -> int:
-    count = db.scalar(
-        select(func.count())
-        .select_from(Registration)
-        .where(
-            Registration.event_id == event_id,
-            Registration.status == "active",
-        )
-    )
-    return int(count or 0)
+def normalize_name(value: str) -> str:
+    return value.strip()
 
 
-def event_to_out(db: Session, event: Event) -> EventOut:
-    active_count = get_active_registration_count(db, event.id)
-    return EventOut(
-        id=event.id,
-        name=event.name,
-        total_seats=event.total_seats,
-        event_date=event.event_date,
-        created_at=event.created_at,
-        total_registrations=active_count,
-        available_seats=max(event.total_seats - active_count, 0),
-    )
+def normalize_username(value: str) -> str:
+    return value.strip().lower()
 
 
-@app.get("/", response_model=MessageResponse)
-def root():
-    return {"message": "Event Registration System API is running"}
+def begin_immediate_transaction(db: Session) -> None:
+    """
+    SQLite-specific write lock to reduce race conditions during registration.
+    If a transaction is already open, roll it back first so BEGIN IMMEDIATE
+    can be issued cleanly.
+    """
+    if db.in_transaction():
+        db.rollback()
+    db.connection().exec_driver_sql("BEGIN IMMEDIATE")
 
 
 @app.post("/events", response_model=EventOut, status_code=status.HTTP_201_CREATED)
 def create_event(payload: EventCreate, db: Session = Depends(get_db)):
-    name = payload.name.strip()
-    if not name:
-        raise HTTPException(status_code=400, detail="Event name cannot be empty")
-
     event_date = normalize_datetime(payload.event_date)
     if event_date <= current_utc_naive():
         raise HTTPException(status_code=400, detail="Event date must be in the future")
 
-    existing_event = db.scalar(select(Event).where(Event.name == name))
-    if existing_event:
-        raise HTTPException(status_code=409, detail="Event name must be unique")
-
     event = Event(
-        name=name,
+        name=normalize_name(payload.name),
         total_seats=payload.total_seats,
         event_date=event_date,
     )
@@ -91,30 +60,70 @@ def create_event(payload: EventCreate, db: Session = Depends(get_db)):
         db.add(event)
         db.commit()
         db.refresh(event)
-        return event_to_out(db, event)
+
+        return EventOut(
+            id=event.id,
+            name=event.name,
+            total_seats=event.total_seats,
+            event_date=event.event_date,
+            created_at=event.created_at,
+            total_registrations=0,
+            available_seats=event.total_seats,
+        )
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Event name must be unique")
 
 
-@app.get("/events", response_model=list[EventOut])
-def list_events(
+@app.get("/events", response_model=List[EventOut])
+def view_events(
     upcoming_only: bool = False,
-    sort_order: Literal["asc", "desc"] = "asc",
+    sort_by_date: Literal["asc", "desc"] = "asc",
     db: Session = Depends(get_db),
 ):
-    stmt = select(Event)
+    active_regs = (
+        select(
+            Registration.event_id,
+            func.count(Registration.id).label("total_regs"),
+        )
+        .where(Registration.status == "active")
+        .group_by(Registration.event_id)
+        .subquery()
+    )
+
+    stmt = (
+        select(
+            Event,
+            func.coalesce(active_regs.c.total_regs, 0).label("total_registrations"),
+        )
+        .outerjoin(active_regs, Event.id == active_regs.c.event_id)
+    )
 
     if upcoming_only:
         stmt = stmt.where(Event.event_date >= current_utc_naive())
 
-    if sort_order == "asc":
-        stmt = stmt.order_by(Event.event_date.asc())
-    else:
+    if sort_by_date == "desc":
         stmt = stmt.order_by(Event.event_date.desc())
+    else:
+        stmt = stmt.order_by(Event.event_date.asc())
 
-    events = db.scalars(stmt).all()
-    return [event_to_out(db, event) for event in events]
+    results = db.execute(stmt).all()
+
+    response = []
+    for event, total_regs in results:
+        response.append(
+            EventOut(
+                id=event.id,
+                name=event.name,
+                total_seats=event.total_seats,
+                event_date=event.event_date,
+                created_at=event.created_at,
+                total_registrations=total_regs,
+                available_seats=max(event.total_seats - total_regs, 0),
+            )
+        )
+
+    return response
 
 
 @app.post(
@@ -123,15 +132,10 @@ def list_events(
     status_code=status.HTTP_201_CREATED,
 )
 def register_user(event_id: int, payload: RegistrationCreate, db: Session = Depends(get_db)):
-    user_name = payload.user_name.strip()
-    if not user_name:
-        raise HTTPException(status_code=400, detail="User name cannot be empty")
-
     try:
-        # SQLite lock to reduce race condition / overbooking issues
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        begin_immediate_transaction(db)
 
-        event = db.get(Event, event_id)
+        event = db.scalar(select(Event).where(Event.id == event_id))
         if not event:
             db.rollback()
             raise HTTPException(status_code=404, detail="Event not found")
@@ -140,25 +144,22 @@ def register_user(event_id: int, payload: RegistrationCreate, db: Session = Depe
             db.rollback()
             raise HTTPException(status_code=400, detail="Cannot register for a past event")
 
-        active_count = get_active_registration_count(db, event_id)
+        active_count = db.scalar(
+            select(func.count())
+            .select_from(Registration)
+            .where(
+                Registration.event_id == event_id,
+                Registration.status == "active",
+            )
+        ) or 0
+
         if active_count >= event.total_seats:
             db.rollback()
             raise HTTPException(status_code=409, detail="Event is full")
 
-        duplicate = db.scalar(
-            select(Registration).where(
-                Registration.event_id == event_id,
-                Registration.user_name == user_name,
-                Registration.status == "active",
-            )
-        )
-        if duplicate:
-            db.rollback()
-            raise HTTPException(status_code=409, detail="User already registered for this event")
-
         registration = Registration(
             event_id=event_id,
-            user_name=user_name,
+            user_name=normalize_username(payload.user_name),
             status="active",
             registered_at=current_utc_naive(),
         )
@@ -168,46 +169,33 @@ def register_user(event_id: int, payload: RegistrationCreate, db: Session = Depe
         db.refresh(registration)
         return registration
 
-    except HTTPException:
-        raise
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Duplicate registration request")
-    except Exception:
+
+    except OperationalError:
         db.rollback()
-        raise
+        raise HTTPException(status_code=503, detail="Database is busy, please retry")
 
 
-@app.post("/events/{event_id}/cancel", response_model=RegistrationOut)
-def cancel_registration(event_id: int, payload: RegistrationCreate, db: Session = Depends(get_db)):
-    user_name = payload.user_name.strip()
-    if not user_name:
-        raise HTTPException(status_code=400, detail="User name cannot be empty")
+@app.delete("/events/{event_id}/registrations/{user_name}", response_model=RegistrationOut)
+def cancel_registration(event_id: int, user_name: str, db: Session = Depends(get_db)):
+    normalized_user_name = normalize_username(user_name)
 
-    try:
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-
-        registration = db.scalar(
-            select(Registration).where(
-                Registration.event_id == event_id,
-                Registration.user_name == user_name,
-                Registration.status == "active",
-            )
+    registration = db.scalar(
+        select(Registration).where(
+            Registration.event_id == event_id,
+            Registration.user_name == normalized_user_name,
+            Registration.status == "active",
         )
+    )
 
-        if not registration:
-            db.rollback()
-            raise HTTPException(status_code=404, detail="Active registration not found")
+    if not registration:
+        raise HTTPException(status_code=404, detail="Active registration not found")
 
-        registration.status = "cancelled"
-        registration.cancelled_at = current_utc_naive()
+    registration.status = "cancelled"
+    registration.cancelled_at = current_utc_naive()
 
-        db.commit()
-        db.refresh(registration)
-        return registration
-
-    except HTTPException:
-        raise
-    except Exception:
-        db.rollback()
-        raise
+    db.commit()
+    db.refresh(registration)
+    return registration
